@@ -19,6 +19,7 @@
 #include <rclcpp/parameter_client.hpp>
 #include <db_tsdf/export_worker.hpp>
 #include <db_tsdf/provenance.hpp>
+#include <db_tsdf/tiles_export.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <cctype>
@@ -188,6 +189,20 @@ public:
         m_colorScheme       = startupParameter<std::string>("color_scheme", "grayscale");
         m_colorBins         = startupParameter<int>("color_bins", 32);
 
+        auto tilesAltitudeMode = startupParameter<std::string>("atak_tiles_altitude_mode", "ground");
+        std::transform(tilesAltitudeMode.begin(), tilesAltitudeMode.end(), tilesAltitudeMode.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        m_tilesParams.groundMode = tilesAltitudeMode != "ellipsoid";
+        m_tilesParams.baseRes = m_tdfGridRes;
+        m_tilesParams.lodMultipliers = db_tsdf::tiles::parseLodMultipliers(
+            startupParameter<std::string>("atak_tiles_lod_multipliers", "4,2,1"), m_tilesLodError);
+        m_tilesParams.maxTrisPerTile = std::max(1000, startupParameter<int>("atak_tiles_max_tris", 200000));
+        m_tilesParams.errorScale = startupParameter<double>("atak_tiles_error_scale", 1.0);
+        if (!std::isfinite(m_tilesParams.errorScale) || m_tilesParams.errorScale <= 0.0) {
+            RCLCPP_WARN(get_logger(), "atak_tiles_error_scale must be finite and positive. Using 1.0.");
+            m_tilesParams.errorScale = 1.0;
+        }
+
         m_numThreads = startupParameter<int>("num_threads", 0);
         m_capacityPolicy = startupParameter<std::string>("capacity_policy", "stop");
         m_memoryBudget = startupParameter<double>("memory_budget_mb", 0.0);
@@ -309,6 +324,9 @@ public:
 
         save_service_atak_ = this->create_service<std_srvs::srv::Trigger>("save_grid_atak_zip",
             std::bind(&TSDFNode::saveGridAtakZip, this, std::placeholders::_1, std::placeholders::_2));
+
+        save_service_atak_tiles_ = this->create_service<std_srvs::srv::Trigger>("save_grid_atak_tiles",
+            std::bind(&TSDFNode::saveGridAtakTiles, this, std::placeholders::_1, std::placeholders::_2));
 
         get_geo_origin_service_ = this->create_service<std_srvs::srv::Trigger>("get_geo_origin",
             std::bind(&TSDFNode::getGeoOrigin, this, std::placeholders::_1, std::placeholders::_2));
@@ -447,6 +465,9 @@ private:
     bool   m_datumEnabled{false};
     double m_datumLat{0}, m_datumLon{0}, m_datumAlt{0}, m_datumYawDeg{0};
     std::atomic<bool> m_headingIsNed{false};
+
+    db_tsdf::tiles::AtakTilesParams m_tilesParams;
+    std::string m_tilesLodError;
 
     std::mutex m_geoMutex;
     std::deque<FixSample> m_fixes;
@@ -756,6 +777,7 @@ private:
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_service_csv_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_service_mesh_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_service_atak_;
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_service_atak_tiles_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr get_geo_origin_service_;
 
     // TF management
@@ -778,6 +800,8 @@ private:
                       std::shared_ptr<std_srvs::srv::Trigger::Response> response);
     void saveGridAtakZip(const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
                          std::shared_ptr<std_srvs::srv::Trigger::Response> response);
+    void saveGridAtakTiles(const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
+                           std::shared_ptr<std_srvs::srv::Trigger::Response> response);
 
     void getGeoOrigin(const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
                       std::shared_ptr<std_srvs::srv::Trigger::Response> response);
@@ -1356,6 +1380,42 @@ void TSDFNode::saveGridAtakZip(const std::shared_ptr<std_srvs::srv::Trigger::Req
             }
         }
     }, response, productName);
+}
+
+void TSDFNode::saveGridAtakTiles(const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+                               std::shared_ptr<std_srvs::srv::Trigger::Response> response)
+{
+    if (!m_tilesLodError.empty()) {
+        response->success = false;
+        response->message = "ATAK tiles export aborted: " + m_tilesLodError;
+        return;
+    }
+
+    GeoAnchor anchor;
+    if (m_geoMode == "off") {
+        anchor.reason = "atak_georef_mode is 'off'";
+    } else {
+        anchor = resolveGeoAnchor();
+    }
+    if (!anchor.valid) {
+        response->success = false;
+        response->message = "ATAK tiles export requires a geographic anchor: " + anchor.reason;
+        return;
+    }
+
+    const db_tsdf::tiles::AtakTilesGeo tilesGeo{
+        .yawGridRad = anchor.yawGridRad,
+        .convergenceRad = anchor.convergenceDeg * db_tsdf::geo::kDeg2Rad,
+        .originE = anchor.originE,
+        .originN = anchor.originN,
+        .originAlt = anchor.originAlt,
+        .zone = anchor.zone,
+        .north = anchor.north,
+    };
+    queueExport("atak_tiles", [tilesGeo, params = m_tilesParams](auto& map, const fs::path& dir) {
+        auto mesh = map.buildSurfaceMesh(0.0f);
+        db_tsdf::tiles::exportAtakTiles(mesh.GetPointer(), tilesGeo, params, (dir / "atak_tiles").string());
+    }, response);
 }
 
 // Returns the immutable WGS-84/ENU datum used for the map frame, plus the

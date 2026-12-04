@@ -156,6 +156,11 @@ void exportMesh(const std::string& filename, float iso_level)
     m_grid.exportMesh(filename, iso_level, m_occMinHits);
 }
 
+vtkSmartPointer<vtkPolyData> buildSurfaceMesh(float iso_level)
+{
+    return m_grid.buildSurfaceMesh(iso_level, m_occMinHits);
+}
+
 // Exports the marching-cubes surface as OBJ + MTL, coloring each
 // triangle by a discrete Z-bin lookup table (centroid-Z based).
 // basename should be given WITHOUT extension, e.g. "atak_mesh" ->

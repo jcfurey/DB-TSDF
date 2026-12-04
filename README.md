@@ -176,6 +176,7 @@ directories appear atomically beneath `output_directory` (default `maps`).
 | `publish_map` | Snapshot of the accumulated surface on transient-local `map_cloud`, with the snapshot's timestamp. No file is written. |
 | `reset_map` | Clear the live map and counters, increment the map epoch; existing snapshots remain independent. |
 | `save_grid_atak_zip` | Writes `atak_mesh.zip`. A configured `geo_origin` produces the map-frame OBJ and origin JSON. Survey exports support UTM placement and shared catalogs. |
+| `save_grid_atak_tiles` | Writes a georeferenced 3D Tiles tileset with GLB meshes. See [ATAK 3D Tiles export](docs/atak_tiles.md). |
 | `get_geo_origin` | Immutable WGS-84/ENU datum and latest valid fix. |
 
 Every file export includes `run.json` with the exact integrated frame count,

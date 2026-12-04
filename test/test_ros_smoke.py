@@ -6,6 +6,7 @@ Run after installing and sourcing the package: python3 test/test_ros_smoke.py
 import contextlib
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -158,6 +159,44 @@ def check_survey(node, catalog, bits, job=None):
     assert product.read_bytes() == (directory / 'atak_mesh.zip').read_bytes()
 
 
+def check_tiles(node, state_hash, anchor_height=0.):
+    result, metadata = export(node, 'save_grid_atak_tiles')
+    assert metadata['state_hash'] == state_hash
+    directory = Path(result['path']) / 'atak_tiles'
+    tileset = json.loads((directory / 'tileset.json').read_text())
+    assert tileset['asset']['version'] == '1.0'
+    root = tileset['root']
+    # The synthetic datum is at the equator on UTM zone 31's central meridian.
+    radius = 6378137. + anchor_height
+    longitude = math.radians(3.)
+    anchor = (radius * math.cos(longitude), radius * math.sin(longitude), 0.)
+    assert len(root['transform']) == 16
+    assert math.dist(root['transform'][12:15], anchor) < 10.
+
+    triangle_counts = []
+    tile = root
+    while True:
+        assert tile['refine'] == 'REPLACE'
+        uri = tile['content']['uri']
+        assert f'atak_tiles/{uri}' in metadata['outputs_sha256']
+        glb = (directory / uri).read_bytes()
+        magic, version, length, json_length, chunk_type = struct.unpack_from('<4sIII4s', glb)
+        assert (magic, version, length, chunk_type) == (b'glTF', 2, len(glb), b'JSON')
+        gltf = json.loads(glb[20:20 + json_length])
+        primitive = gltf['meshes'][0]['primitives'][0]
+        indices = gltf['accessors'][primitive['indices']]['count']
+        assert indices > 0 and indices % 3 == 0
+        triangle_counts.append(indices // 3)
+        children = tile.get('children', [])
+        if not children:
+            assert tile['geometricError'] == 0.
+            break
+        assert len(children) == 1 and children[0]['geometricError'] < tile['geometricError']
+        tile = children[0]
+    assert len(triangle_counts) == 3
+    assert triangle_counts[0] < triangle_counts[1] < triangle_counts[2]
+
+
 def live(root, bits):
     namespace = '/smoke_' + str(bits)
     config = root / f'{bits}.yaml'
@@ -168,7 +207,8 @@ def live(root, bits):
         params.update(datum_enabled=True, datum_lat=0., datum_lon=3.,
                       in_navsat_topic='survey_fix', in_heading_topic='survey_heading')
     else:
-        params.update(geo_origin_configured=True, geo_origin_latitude=0., geo_origin_longitude=3.)
+        params.update(geo_origin_configured=True, geo_origin_latitude=0., geo_origin_longitude=3.,
+                      geo_origin_altitude=42., atak_tiles_altitude_mode='ellipsoid')
     config.write_text(yaml.safe_dump({'/**': {'ros__parameters': params}}))
     executable = 'db_tsdf_node' if bits == 16 else 'db_tsdf_node_32'
     command = ['ros2', 'run', 'db_tsdf', executable, '--ros-args', '-r', '__ns:=' + namespace,
@@ -206,6 +246,7 @@ def live(root, bits):
             _, mesh_metadata = export(node, 'save_grid_mesh')
             assert mesh_metadata['state_hash'] == metadata['state_hash']
             check_survey(node, catalog, bits)
+            check_tiles(node, metadata['state_hash'], anchor_height=params.get('geo_origin_altitude', 0.))
             saved, _ = export(node, 'save_grid_checkpoint')
             checkpoint = Path(saved['path']) / 'map.dbtsdf'
             export(node, 'publish_map')
@@ -220,6 +261,8 @@ def live(root, bits):
             assert call(node, 'get_status')['allocated_blocks'] == 0
             failed, _ = export(node, 'save_grid_pcd', success=False)
             assert not Path(failed['path']).exists()
+            failed_tiles, _ = export(node, 'save_grid_atak_tiles', success=False)
+            assert not Path(failed_tiles['path']).exists() and not Path(failed_tiles['path'] + '.partial').exists()
             job = call(node, '/db_tsdf/export_survey_mesh')
             export(node, '/db_tsdf/export_survey_mesh', success=False, job=job)
             assert not (catalog / job['product']).exists() and not list(catalog.glob('.*.part'))
@@ -232,6 +275,7 @@ def live(root, bits):
             if bits == 16:
                 service = '/db_tsdf/export_survey_mesh'
                 call(node, service, expected=False)
+                assert 'requires a geographic anchor' in call(node, 'save_grid_atak_tiles', expected=False)
                 fixes = node.create_publisher(NavSatFix, 'survey_fix', qos)
                 headings = node.create_publisher(PoseWithCovarianceStamped, 'survey_heading', qos)
                 wait_for(node, lambda: fixes.get_subscription_count() and headings.get_subscription_count())
@@ -246,6 +290,7 @@ def live(root, bits):
                     return call(node, service, expected=None)
 
                 check_survey(node, catalog, bits, job=wait_for(node, request_with_live_anchor))
+                check_tiles(node, metadata['state_hash'])
             _, restored = export(node, 'save_grid_pcd')
             assert restored['state_hash'] == metadata['state_hash']
     finally:
@@ -340,7 +385,7 @@ def main():
             live(root, 32)
             legacy(root)
             replay(root)
-            print('ROS smoke passed: live QoS, TF, validation, snapshots, checkpoints, namespaces, and replay')
+            print('ROS smoke passed: live QoS, TF, validation, snapshots, 3D Tiles, checkpoints, namespaces, and replay')
         finally:
             rclpy.shutdown()
 
